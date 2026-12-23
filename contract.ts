@@ -11,7 +11,7 @@
 // (the same SignInProviders mechanism the sign-in and radius plugins use for their own anonymous entry points), not
 // a GateKind method. This contract only covers what an already-signed-in admin configures.
 
-import { admin, editor, int, method, obj, opt, Role, str, viewer, WorkspaceId } from "@earendil-works/pi-roam/v1";
+import { admin, int, method, obj, opt, Role, str, viewer, WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { messages } from "./messages.ts";
 import { gatingPlugin } from "./plugin.ts";
 
@@ -30,7 +30,10 @@ export const GateView = gatingPlugin.view("gate");
 /** A gate: its own signing identity, where it pays, what it prices, and what it unlocks. */
 export const GateKind = gatingPlugin.thing("gate", {
 	version: 1,
-	make: { atLeast: editor },
+	// Phase-1 scope: exactly one Gate, made once by this plugin's own server code, not by an editor -- `seed`
+	// (not `make`) is Pi's own mechanism for that (`OneThing` on the server resolves it; `server.ts`'s header
+	// has the live bug this replaced: an in-memory "does one exist yet" check that forgot on every restart).
+	seed: { name: "Gate", input: {} },
 	state: {
 		"trustee-pk": str(), // this gate's own signing identity (derived once from its vaulted secret key)
 		"trustee-sk-token": str(), // the Secrets vault token for the matching secret key; never the key itself

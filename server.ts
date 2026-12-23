@@ -8,9 +8,11 @@
 // Known scaffold limitations:
 // - `pendingNonces`/`provenIdentities` are plain in-memory Maps, not thingValue-backed state, so they don't survive
 //   a restart and won't be consistent across more than one worker.
-// - The public route below serves exactly one Gate at a time -- whichever GateKind thing's `implement()` last ran
-//   (`activeGateThing`). Routing a request to a specific one of several Gates (e.g. by ThingId in the path) is
-//   deferred.
+// - The public route below serves exactly one Gate at a time: `OneThing` (server.ts's own resolution of
+//   contract.ts's `seed`) -- not an in-memory "did I just make one" variable, the live bug an earlier version of
+//   this file had (every restart forgot it, so admin-setup made a fresh Gate each time; 6 orphaned duplicates were
+//   found and removed live because of it). Routing a request to a specific one of several Gates (e.g. by ThingId in
+//   the path) is deferred -- moot now that there's only ever one.
 //
 // A state field's own accessor (`"trustee-pk": () => trusteePk.value`, etc.) answers its *live* `Watchable`, the
 // framework's own reactive wire shape (thingServer requires one per declared `state` field, whatever its ticks
@@ -42,12 +44,13 @@ import {
 	PI_WORKSPACE,
 	Role,
 	str,
+	until,
 	Workspace,
 	WorkspaceId,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
 import type { HttpResponse } from "@earendil-works/pi-roam/v1/server";
-import { ServerCommands, ServerRuntime, thingServer } from "@earendil-works/pi-roam/v1/server";
+import { OneThing, ServerCommands, ServerRuntime, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { Secrets } from "@earendil-works/pi-roam/v1/server/secrets";
 import { SignInFlow, SignInProviders } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { Keypair } from "@stellar/stellar-sdk/base";
@@ -70,9 +73,6 @@ const TargetPlace = gatingPlugin.thingValue(GateKind, "target-place", {
 const GrantRole = gatingPlugin.thingValue(GateKind, "grant-role", { version: 1, schema: Role, empty: "participant" });
 const ExpirySeconds = gatingPlugin.thingValue(GateKind, "expiry-seconds", { version: 1, schema: int(), empty: 3600 });
 
-// Phase-1 scope: exactly one active Gate -- see this file's header. Set when a GateKind thing's implement() runs.
-let activeGateThing: Parameters<typeof TrusteePk.at>[1] | undefined;
-
 // In-memory only -- see this file's header.
 const pendingNonces = new Map<string, number>(); // nonce -> expiresAt
 const provenIdentities = new Map<string, { invite: string; expiresAt: number }>(); // applicantPk -> ...
@@ -88,7 +88,6 @@ export default defineFacet((host) => {
 			const targetPlace = TargetPlace.at(self, thing);
 			const grantRole = GrantRole.at(self, thing);
 			const expirySeconds = ExpirySeconds.at(self, thing);
-			activeGateThing = thing;
 
 			return {
 				// One accessor per declared state field, its key kebab-case to match -- required structurally, gated
@@ -125,24 +124,24 @@ export default defineFacet((host) => {
 		},
 	});
 
-	// One-time dev/demo setup, with no browser and no signed-in caller at all: makes a Gate in Pi's root workspace
-	// (if none exists yet), provisions its trustee key, and configures demo defaults. `host.root` is the same
-	// no-caller-principal escape hatch `ServerCommands` handlers get everywhere else that needs one (radius's own
-	// account-sign-in commands use it the same way) -- there's no "admin" to check a tick against here either, same
-	// as the public route above, just privileged by being a local command instead of being public. Invoke over the
-	// data directory's own socket (see scripts/admin-setup.mjs); there's no CLI subcommand for an arbitrary command
-	// name (checked: src/bin.ts has no generic passthrough), only this project's own raw socket protocol
-	// (local-socket.ts's `conversation`: one JSON line in, one JSON line back).
+	// One-time dev/demo setup, with no browser and no signed-in caller at all: resolves the one seeded Gate (Pi
+	// makes it the moment this plugin registers -- contract.ts's `seed`; `OneThing` is how server code anywhere
+	// resolves a kind's seeded thing, never a locally-remembered id), provisions its trustee key, and configures
+	// demo defaults. `host.root` is the same no-caller-principal escape hatch `ServerCommands` handlers get
+	// everywhere else that needs one (radius's own account-sign-in commands use it the same way) -- there's no
+	// "admin" to check a tick against here either, same as the public route below, just privileged by being a
+	// local command instead of being public. Invoke over the data directory's own socket (see
+	// scripts/admin-setup.mjs); there's no CLI subcommand for an arbitrary command name (checked: src/bin.ts has
+	// no generic passthrough), only this project's own raw socket protocol (local-socket.ts's `conversation`: one
+	// JSON line in, one JSON line back).
 	contribute(host, gatingPlugin.id("admin-setup"), (self) => {
 		const runtime = self.registry(ServerRuntime);
 		self.contribute(ServerCommands, {
 			name: "kot-gating-setup",
 			run: async (context) =>
 				runtime.value.host.root(async (ctx) => {
-					const place = await ctx.get(Workspace, { workspace: PI_WORKSPACE });
-					const thing =
-						activeGateThing ??
-						(await place.makeThing!({ kind: GateKind.name, name: "gate", input: {} }, ctx)).thing;
+					const one = await ctx.get(OneThing, { kind: GateKind.name });
+					const thing = await until(one.thing, (id) => id !== "", ctx);
 					const gate = await ctx.get(GateKind.contract, { workspace: PI_WORKSPACE, thing });
 					const { trusteePk } = await gate.provisionTrustee!({}, ctx);
 					await gate.configure!(
@@ -167,8 +166,12 @@ export default defineFacet((host) => {
 			name: "gate",
 			title: messages.message("providerTitle"),
 			routes: {
-				"POST /nonce": async (): Promise<HttpResponse> => {
-					if (activeGateThing === undefined) {
+				"POST /nonce": async (_request, outerCtx): Promise<HttpResponse> => {
+					const thing = await runtime.value.host.root(async (ctx) => {
+						const one = await ctx.get(OneThing, { kind: GateKind.name });
+						return one.thing.value;
+					}, outerCtx);
+					if (thing === "") {
 						return { kind: "error", status: 404, message: "no gate configured yet" };
 					}
 					const nonce = randomBytes(24).toString("base64url");
@@ -177,11 +180,6 @@ export default defineFacet((host) => {
 				},
 
 				"POST /claim": async (request, outerCtx): Promise<HttpResponse> => {
-					if (activeGateThing === undefined) {
-						return { kind: "error", status: 404, message: "no gate configured yet" };
-					}
-					const thing = activeGateThing;
-
 					const body = (await request.json()) as { applicantPk?: unknown; nonce?: unknown; sig?: unknown } | null;
 					if (
 						typeof body?.applicantPk !== "string" ||
@@ -208,6 +206,11 @@ export default defineFacet((host) => {
 						return { kind: "error", status: 400, message: "signature does not prove control of applicantPk" };
 
 					return runtime.value.host.root(async (ctx): Promise<HttpResponse> => {
+						const one = await ctx.get(OneThing, { kind: GateKind.name });
+						const thing = one.thing.value;
+						if (thing === "") {
+							return { kind: "error", status: 404, message: "no gate configured yet" };
+						}
 						const gate = await ctx.get(GateKind.contract, { workspace: PI_WORKSPACE, thing });
 						if (gate["trustee-pk"]!.value === "") {
 							return {
@@ -238,11 +241,6 @@ export default defineFacet((host) => {
 				},
 
 				"POST /redeem": async (request, outerCtx): Promise<HttpResponse> => {
-					if (activeGateThing === undefined) {
-						return { kind: "error", status: 404, message: "no gate configured yet" };
-					}
-					const thing = activeGateThing;
-
 					const body = (await request.json()) as { invite?: unknown; paymentTx?: unknown } | null;
 					if (typeof body?.invite !== "string" || typeof body.paymentTx !== "string") {
 						return { kind: "error", status: 400, message: "invite and paymentTx are required strings" };
@@ -266,6 +264,11 @@ export default defineFacet((host) => {
 					}
 
 					return runtime.value.host.root(async (ctx): Promise<HttpResponse> => {
+						const one = await ctx.get(OneThing, { kind: GateKind.name });
+						const thing = one.thing.value;
+						if (thing === "") {
+							return { kind: "json", value: { ok: false, reason: "no gate configured yet" } };
+						}
 						const gate = await ctx.get(GateKind.contract, { workspace: PI_WORKSPACE, thing });
 						if (signedBy !== gate["trustee-pk"]!.value) {
 							return { kind: "json", value: { ok: false, reason: "invite not signed by this gate" } };
