@@ -1,0 +1,7 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "kot.gating",
+	"version": "0.1.0",
+	"title": "KoT Gating",
+	"description": "Gate a place behind a signed invite and a memo-hashed Stellar payment"
+}
